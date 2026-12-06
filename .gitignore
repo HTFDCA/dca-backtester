@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+dca_backtest_out/
+out/
+.cache/
+*.log
+# never commit keys or private data
+secrets*.yaml
+*.env
+.env
