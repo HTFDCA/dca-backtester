@@ -73,12 +73,28 @@ Output (`dca_backtest_out/`): `report.md`, `trades.csv`, `equity.csv`, `equity.p
 
 Built and used every day by **HTF Adaptive DCA Signals** — a DCA trading system on higher-timeframe levels.
 Every closed trade is posted with the real Bybit account result, losses included.
+Also see our [Cornix signal builder](https://github.com/HTFDCA/cornix-signal-builder),
+[trade results video](https://github.com/HTFDCA/trade-results-video) and
+[AI Cornix autotrader](https://github.com/HTFDCA/ai-cornix-autotrader) skills.
 
 - Telegram channel: https://t.me/freesignalsch
 - Auto-trade the signals with Cornix: https://dashboard.cornix.io/register/E2B9CD75
 - Copy our account on Bybit: https://bybit.onelink.me/EhY6/w3ffhm7b?action=inviteToCopy
 
 The Cornix and Bybit links are referral links; using them costs you nothing extra.
+
+## Support this project
+
+Free and open source. If it saves you time, you can support further development with USDT:
+
+| Network | Address |
+|---|---|
+| BNB Smart Chain (BEP20) | `0x3824A8920199CB059a22297bfCFeDd555df093cb` |
+| Ethereum (ERC20) | `0x3824A8920199CB059a22297bfCFeDd555df093cb` |
+| Tron (TRC20) | `TYzVA6S7F8kUnPsQj8kebYcSc1nRobqQwB` |
+
+Send **USDT only**, and only on the network shown next to the address. Coins sent on another network may be lost.
+Starring the repository and sharing it helps too.
 
 ## Disclaimer
 
