@@ -93,6 +93,10 @@ python3 scripts/compare_live.py dca_backtest_out/trades.csv closed_pnl.csv --sid
 Output (`dca_backtest_out/`): `report.md` (summary with margin per trade and compounded return per day,
 variants with halves A / B, equity by month, periods, stops), `trades.csv`, `equity.csv`, `equity.png`.
 
+**Signals from any Telegram channel:** the [Telegram signal auditor](https://github.com/HTFDCA/telegram-signal-auditor)
+downloads a public channel (or reads a Telegram Desktop export) and writes a ready `signals.csv` for this backtester,
+plus what the channel claimed, to compare signal by signal.
+
 ## Try it on real signals: our channel
 
 `examples/htf_channel_signals.csv` holds every DCA signal published in our Telegram channel
@@ -125,8 +129,9 @@ your own. A backtest of past signals is not a promise of future results.
 Built and used every day by **HTF Adaptive DCA Signals** — a DCA trading system on higher-timeframe levels.
 Every closed trade is posted with the real Bybit account result, losses included.
 Also see our [Cornix signal builder](https://github.com/HTFDCA/cornix-signal-builder),
-[trade results video](https://github.com/HTFDCA/trade-results-video) and
-[AI Cornix autotrader](https://github.com/HTFDCA/ai-cornix-autotrader) skills.
+[trade results video](https://github.com/HTFDCA/trade-results-video),
+[AI Cornix autotrader](https://github.com/HTFDCA/ai-cornix-autotrader) and
+[Telegram signal auditor](https://github.com/HTFDCA/telegram-signal-auditor) (audit any signal channel: claimed results vs candles) skills.
 
 - Telegram channel: https://t.me/freesignalsch
 - Auto-trade the signals with Cornix: https://dashboard.cornix.io/register/E2B9CD75

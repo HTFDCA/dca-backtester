@@ -22,6 +22,8 @@ Optional: `e1_market` (default true = E1 filled at market at the signal time; fa
 - If the user pastes signals as text (Telegram / Cornix format), parse them into a CSV, show the first rows
   and ask the user to confirm before running. See `examples/signals_example.csv`.
 - Never ask for exchange API keys: only public candles are used.
+- Signals from a Telegram channel link: use the telegram-signal-auditor skill
+  (github.com/HTFDCA/telegram-signal-auditor) - it writes `signals.csv` in this format.
 - No signals yet? `examples/htf_channel_signals.csv` has 328 real signals of the HTF Adaptive DCA Signals channel
   (Oct–Dec 2026) to try the skill on.
 
