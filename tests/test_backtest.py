@@ -83,6 +83,18 @@ def test_end_to_end_offline(tmp="/tmp/dca_bt_test"):
     rep = (Path(tmp) / "report.md").read_text()
     assert "## Entry weights" in rep and "## Trigger multiple" in rep and "## Fixed take-profit" in rep
     assert (Path(tmp) / "trades.csv").exists()
+    # signals with take-profits, a per-signal stop_mode, TP ratio and stop-mode variants
+    csv.write_text("time,symbol,side,entries,stop,tps,stop_mode\n"
+                   "2026-01-01 00:00,AAAUSDT,long,100;99;98,96.5,100.6;101.2;102,\n"
+                   "2026-01-02 00:00,BBBUSDT,short,100;101;102,103.5,99.4;98.8,moving_target\n"
+                   "2026-01-03 00:00,CCCUSDT,long,100;99.2;98.1;97,95.9,,\n")
+    sys.argv = ["x", str(csv), "--out", tmp, "--tp-ratios", "50,30,20;even",
+                "--stop-mode", "none;breakeven:target:1;moving_2_target;percent_below_highest:0.3:target:1",
+                "--horizon", "600"]
+    B.main()
+    rep = (Path(tmp) / "report.md").read_text()
+    assert "## Take-profit ratios" in rep and "## Stop after take-profits" in rep and "TPs reached" in rep, rep
+    assert "tps_hit" in (Path(tmp) / "trades.csv").read_text()
 
 
 def test_risk_sizing_loses_risk_pct_at_stop():
@@ -118,6 +130,64 @@ def test_daily_compounded_and_ladder_risk():
     d = B.daily_compounded(100, 121, t, t + timedelta(days=2))
     assert abs(d - 10) < 1e-9
     assert abs(B.ladder_risk([100, 98], [0.5, 0.5], 95.04) - 4.0) < 1e-9
+
+
+def test_tps_partial_exits_and_cancel_entries():
+    # long E1 100 market, E2 99 never fills; TP1 101 (50%), TP2 102 (50%); no stop move
+    bars = [bar(0, 100, 100.5, 99.5, 100.2), bar(1, 100.2, 101.1, 100.1, 101), bar(2, 101, 101.5, 98.5, 99),
+            bar(3, 99, 102.2, 99, 102)]
+    r = B.replay_tps(bars, [100, 99], [0.5, 0.5], 97, [101, 102], [0.5, 0.5], 1, 0.0, 0.0)
+    # E2 at 99 is touched on bar 2 but entries were cancelled at TP1 (bar 1): position stays 0.5
+    assert r["reason"] == "tp" and r["tps_hit"] == 2 and r["filled"] == 1, r
+    assert abs(r["pnl"] - (0.25 * 1.0 + 0.25 * 2.0)) < 1e-9, r["pnl"]
+
+
+def test_tps_breakeven_after_tp1():
+    bars = [bar(0, 100, 100.2, 99.9, 100), bar(1, 100, 101.2, 100, 101), bar(2, 101, 101, 99.8, 99.9)]
+    sm = B.parse_stop_mode("breakeven:target:1")
+    r = B.replay_tps(bars, [100], [1.0], 97, [101, 103], [0.5, 0.5], 1, 0.0, 0.0, stop_mode=sm)
+    assert r["reason"] == "stop_after_tp" and r["tps_hit"] == 1 and r["exit"] == 100, r
+    assert abs(r["pnl"] - 0.5) < 1e-9                    # +1 % on half, 0 on the rest
+    r = B.replay_tps(bars, [100], [1.0], 97, [101, 103], [0.5, 0.5], 1, 0.0, 0.0)          # no stop move
+    assert r["reason"] == "open", r
+
+
+def test_tps_moving_targets_short():
+    # short E1 100; TP 99 / 98 / 97 by 1/3; moving_target: after TP2 the stop is at TP1 = 99
+    bars = [bar(0, 100, 100.1, 99.9, 100), bar(1, 100, 100, 98.9, 99), bar(2, 99, 99, 97.9, 98),
+            bar(3, 98, 99.2, 98, 99.1)]
+    th = [1 / 3] * 3
+    r = B.replay_tps(bars, [100], [1.0], 103, [99, 98, 97], th, -1, 0.0, 0.0,
+                     stop_mode=B.parse_stop_mode("moving_target"))
+    assert r["reason"] == "stop_after_tp" and r["exit"] == 99 and r["tps_hit"] == 2, r
+    assert abs(r["pnl"] - (1 + 2 + 1) / 3) < 1e-9
+    # moving_2_target: after TP2 the stop is only at the entry, so the bounce to 99.2 does not close it
+    r = B.replay_tps(bars, [100], [1.0], 103, [99, 98, 97], th, -1, 0.0, 0.0,
+                     stop_mode=B.parse_stop_mode("moving_2_target"))
+    assert r["reason"] == "open" and r["tps_hit"] == 2, r
+
+
+def test_tps_percent_below_highest_and_stop_modes():
+    bars = [bar(0, 100, 100.1, 99.9, 100), bar(1, 100, 101, 100, 101), bar(2, 101, 102, 101, 102),
+            bar(3, 102, 102, 101.4, 101.5)]
+    sm = B.parse_stop_mode("percent_below_highest:0.5:target:1")
+    r = B.replay_tps(bars, [100], [1.0], 97, [101, 105], [0.5, 0.5], 1, 0.0, 0.0, stop_mode=sm)
+    assert r["reason"] == "stop_after_tp" and abs(r["exit"] - 102 * 0.995) < 1e-9, r
+    for bad in ("moving_target:percent:1", "moving_2_target:target:1", "percent_below_highest", "foo"):
+        try:
+            B.parse_stop_mode(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    assert B.parse_stop_mode("none") is None
+    assert B.parse_stop_mode("percent_below_triggers:0.4:percent:1") == ("percent_below_triggers", 0.4, ("percent", 1.0))
+
+
+def test_tps_stop_before_tp1():
+    bars = [bar(0, 100, 100.1, 98.9, 99), bar(1, 99, 99.2, 96.5, 96.8)]
+    r = B.replay_tps(bars, [100, 99], [0.5, 0.5], 97, [101, 102], [0.5, 0.5], 1, 0.1, 0.2)
+    assert r["reason"] == "sl" and r["tps_hit"] == 0
+    assert abs(r["pnl"] - (97 / 99.5 - 1) * 100 + 0.3) < 1e-9
 
 
 if __name__ == "__main__":

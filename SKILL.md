@@ -13,7 +13,9 @@ Script: `scripts/dca_backtest.py` (Python 3.9+, `pip install requests`; `matplot
 One signal per row (CSV) or line (JSONL). Required: `time` (UTC), `symbol` (e.g. `SOONUSDT`), `side`
 (`long` / `short`), `entries` (E1..En; CSV: `;`-separated, JSONL: list), `stop`.
 Optional: `e1_market` (default true = E1 filled at market at the signal time; false = E1 is a limit order),
-`trigger_pct`, `trail_pct` (per-signal exit settings).
+`trigger_pct`, `trail_pct` (per-signal exit settings), `tps` (TP1..TPn, up to 10, `;`-separated) and `stop_mode`
+(Cornix stop after TPs: `none`, `breakeven:target:1`, `breakeven:percent:0.5`, `moving_target`, `moving_2_target`,
+`percent_below_highest:0.5:target:1`, `percent_below_triggers:0.4:target:1`).
 
 - Long: entries descending, stop below the last entry. Short: entries ascending, stop above.
 - Times must be UTC. Convert exchange or Telegram local times first and say so to the user.
@@ -38,6 +40,11 @@ Comparisons on the same signals (add any of them):
 - `--weights "even;40,30,20,10;10,20,30,40"` - entry weight variants (first one is the base)
 - `--trigger-mults 0.8,1,1.2,1.5` - trigger size
 - `--trail-fracs 0.3,0.5,0.7` - trailing width
+- signals with `tps` exit by their take-profits instead of the trailing rule: `--tp-ratios "50,30,20;even"` (share
+  at TP1..TPn, by target number like Cornix) and `--stop-mode "none;breakeven:target:1;moving_target"` (stop after
+  TPs; a signal's own `stop_mode` is used in the base run). Unfilled entries are cancelled at TP1.
+  `--ignore-tps` tests the trailing rule on the same signals instead. Ask the user for the channel's Cornix TP ratios
+  and stop setting - they are in the Cornix configuration, not in the signal text.
 - `--tp-pcts 0.8,1,1.5` - one fixed take-profit (moved with the average entry) instead of the trailing
 
 Position size and real-account limits (ask the user how their bot sizes trades):

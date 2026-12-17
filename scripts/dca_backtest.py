@@ -31,7 +31,12 @@ Input: CSV or JSONL with one signal per row / line:
   entries   E1..En prices; CSV: separated by ';' or '|'; JSONL: a list
   stop      stop-loss price (beyond the last entry)
   optional: e1_market (true = E1 is a market entry at the signal time, default true),
-            trigger_pct / trail_pct (per-signal exit settings, override the rule)
+            trigger_pct / trail_pct (per-signal exit settings, override the rule),
+            tps (TP1..TPn prices, up to 10, like entries) - the signal then exits by its take-profits:
+              a share of the position at each TP (--tp-ratios, by target number like Cornix), unfilled entries
+              cancelled at TP1, the stop moved after TPs by --stop-mode or the signal's stop_mode column
+              (Cornix types: breakeven, moving_target, moving_2_target, percent_below_highest,
+              percent_below_triggers; trigger target:N or percent:X)
 
 Candles come from the public Bybit API (no API key needed) and are cached on disk.
 
@@ -43,6 +48,8 @@ Usage:
   python3 dca_backtest.py signals.jsonl --weights "even;40,30,20,10;10,20,30,40"
   python3 dca_backtest.py signals.csv --sizing risk --risk-pct 3 --bank 500 --min-order-usd 5
   python3 dca_backtest.py signals.csv --split-dates 2026-10-01,2026-11-15
+  python3 dca_backtest.py signals_with_tps.csv --tp-ratios "50,30,20;34,33,33" \\
+      --stop-mode "none;breakeven:target:1;moving_target;percent_below_highest:0.5:target:1"
 
 Output (folder --out, default ./dca_backtest_out): report.md, trades.csv, equity.csv
 (+ equity.png when matplotlib is installed).
@@ -139,10 +146,22 @@ def load_signals(path):
             if len(set(entries)) != len(entries):
                 print(f"[INPUT] row {i}: equal entry prices - Cornix merges them into one order, so the order "
                       f"numbers (and the entry ratios) shift", file=sys.stderr)
+            tp = r.get("tps")
+            if isinstance(tp, str):
+                tp = [x for x in tp.replace("|", ";").replace(",", ";").split(";") if x.strip()]
+            tps = [float(x) for x in (tp or [])]
+            if len(tps) > 10 or len(entries) > 10:
+                raise ValueError("Cornix allows at most 10 entries and 10 take-profits")
+            if tps and (any(sign * (x - entries[0]) <= 0 for x in tps)
+                        or any(sign * (b - a) <= 0 for a, b in zip(tps, tps[1:]))):
+                raise ValueError("take-profits must be beyond E1 and go in the trade direction (TP1 nearest)")
+            smode = r.get("stop_mode")
+            smode = parse_stop_mode(smode) if smode not in (None, "") else "default"
             out.append({"row": i, "t0": parse_time(r.get("time")), "symbol": str(r["symbol"]).strip().upper(),
                         "side": side, "sign": sign, "entries": entries, "stop": stop,
                         "e1_market": parse_bool(r.get("e1_market"), True),
-                        "trigger_pct": num(r.get("trigger_pct")), "trail_pct": num(r.get("trail_pct"))})
+                        "trigger_pct": num(r.get("trigger_pct")), "trail_pct": num(r.get("trail_pct")),
+                        "tps": tps, "stop_mode": smode})
         except Exception as e:
             bad += 1
             print(f"[INPUT] row {i} skipped: {e}", file=sys.stderr)
@@ -256,6 +275,143 @@ def replay(bars, prices, weights, stop, trigger, trail, sign, fee, slip, e1_mark
     if not bars:
         return dict(pnl=0.0, reason="nodata", filled=0, depth=0.0, minutes=0)
     return result(bars[-1][4], "open", len(bars))
+
+
+STOP_MODES = ("none", "breakeven", "moving_target", "moving_2_target", "percent_below_highest",
+              "percent_below_triggers")
+
+
+def parse_stop_mode(spec):
+    """'none' | 'breakeven:target:1' | 'breakeven:percent:0.5' | 'moving_target[:target:1]' |
+    'moving_2_target[:target:2]' | 'percent_below_highest:0.5:percent:1' | 'percent_below_triggers:0.4:target:1'.
+    Returns (mode, trail_pct, (kind, value)) or None for none."""
+    if not spec or str(spec).strip().lower() in ("none", "off", "-"):
+        return None
+    p = [x.strip().lower() for x in str(spec).replace(" ", "_").split(":") if x.strip()]
+    mode = p[0]
+    if mode not in STOP_MODES:
+        raise ValueError(f"stop mode '{mode}' (use: {', '.join(STOP_MODES)})")
+    pct = None
+    if mode.startswith("percent_below"):
+        if len(p) < 2:
+            raise ValueError(f"{mode} needs its percent, e.g. {mode}:0.5:target:1")
+        pct, p = float(p[1]), [mode] + p[2:]
+    default = ("target", 2) if mode == "moving_2_target" else ("target", 1)
+    trig = (p[1], float(p[2])) if len(p) >= 3 else default
+    if trig[0] not in ("target", "percent"):
+        raise ValueError(f"trigger '{trig[0]}' (target or percent)")
+    if mode in ("moving_target", "moving_2_target") and trig[0] != "target":
+        raise ValueError(f"{mode} needs a target trigger (Cornix)")
+    if mode == "moving_2_target" and trig[1] < 2:
+        raise ValueError("moving_2_target needs target 2 or higher (Cornix)")
+    if trig[0] == "target":
+        trig = ("target", int(trig[1]))
+    return mode, pct, trig
+
+
+def stop_mode_label(sm):
+    if not sm:
+        return "none"
+    mode, pct, (k, v) = sm
+    return f"{mode}{f' {pct:g}%' if pct is not None else ''} after {'TP' + str(v) if k == 'target' else f'{v:g}%'}"
+
+
+def replay_tps(bars, prices, weights, stop, tps, tp_weights, sign, fee, slip, e1_market=True, stop_mode=None,
+               tp_fee_saving=0.0):
+    """Replay one ladder with take-profit targets the way Cornix runs them.
+
+    tps: TP1..TPn prices (n <= 10); tp_weights: share of the position closed at each TP (sum 1, by target
+    number like Cornix ratios; the last TP closes what is left). At the first TP the unfilled entries are
+    cancelled (Cornix default), so the position size is fixed from then on.
+    stop_mode (parse_stop_mode): how the stop moves -
+      breakeven              stop -> average entry when the trigger is reached
+      moving_target          after TP k (k >= trigger): stop -> TP k-1 (the average entry after TP1)
+      moving_2_target        after TP k (k >= trigger): stop -> TP k-2 (the average entry after TP2)
+      percent_below_highest  after the trigger: stop follows the best price at pct %
+      percent_below_triggers after the trigger: stop pct % behind the last reached TP (or the % trigger price)
+    Conservative intra-bar order: fills and the stop first, then TPs; a moved stop works from the next bar.
+    pnl = % of the PLANNED position, fees per closed part (limit TPs save tp_fee_saving), slippage on stops."""
+    n_e = len(prices)
+    filled = [i == 0 and e1_market for i in range(n_e)]
+    cur_stop, moved = stop, False
+    ref, span, worst = prices[0], abs(prices[0] - stop), prices[0]
+    hit, q_open, q_base, realized, frozen = 0, None, None, 0.0, False
+    best, triggered = None, False
+    mode, pct, trig = stop_mode if stop_mode else (None, None, None)
+
+    def avg():
+        q = sum(w for w, f in zip(weights, filled) if f)
+        return (sum(p * w for p, w, f in zip(prices, weights, filled) if f) / q) if q else None, q
+
+    def close(part, px, kind, a):
+        f_ = fee - (tp_fee_saving if kind == "tp" else 0.0)
+        return part * sign * (px / a - 1) * 100 - part * f_ - (part * slip if kind == "stop" else 0.0)
+
+    def done(reason, k, a, px):
+        depth = max(0.0, sign * (ref - worst)) / span if span > 0 else 0.0
+        return dict(pnl=realized, reason=reason, filled=sum(filled), depth=min(depth, 1.0), minutes=k,
+                    avg_entry=a, exit=px, tps_hit=hit)
+
+    def raise_stop(new):
+        nonlocal cur_stop, moved
+        if new is not None and sign * (new - cur_stop) > 0:
+            cur_stop, moved = new, True
+
+    for k, (_, _, h, l, c) in enumerate(bars):
+        adv = l if sign > 0 else h
+        fav = h if sign > 0 else l
+        if not frozen:
+            for i, p in enumerate(prices):
+                if not filled[i] and sign * (adv - p) <= 0:
+                    filled[i] = True
+        if not any(filled):
+            continue
+        a, q = avg()
+        if not frozen:
+            q_open = q                                   # nothing is sold before TP1
+        worst = adv if sign * (adv - worst) < 0 else worst
+        if sign * (adv - cur_stop) <= 0:
+            if not moved:
+                worst = stop
+            realized += close(q_open, cur_stop, "stop", a)
+            reason = "sl" if not moved else ("stop_after_tp" if hit else "moved_stop")
+            return done(reason, k, a, cur_stop)
+        # take-profits (favourable side of the bar)
+        while hit < len(tps) and sign * (fav - tps[hit]) >= 0:
+            if not frozen:
+                frozen, q_base = True, q                 # Cornix cancels the unfilled entries at TP1
+            part = q_open if hit == len(tps) - 1 else min(q_open, tp_weights[hit] * q_base)
+            realized += close(part, tps[hit], "tp", a)
+            q_open -= part
+            hit += 1
+            if q_open <= 1e-12:
+                return done("tp", k, a, tps[hit - 1])
+        # stop management (takes effect from the next bar)
+        best = fav if best is None or sign * (fav - best) > 0 else best
+        if mode:
+            kind, val = trig
+            if not triggered:
+                triggered = hit >= val if kind == "target" else sign * (best / a - 1) * 100 >= val
+                trig_px = a * (1 + sign * val / 100) if kind == "percent" else None
+                if triggered and mode == "percent_below_triggers" and kind == "percent":
+                    raise_stop(trig_px * (1 - sign * pct / 100))
+            if triggered:
+                if mode == "breakeven":
+                    raise_stop(a)
+                elif mode == "moving_target" and hit >= 1:
+                    raise_stop(a if hit == 1 else tps[hit - 2])
+                elif mode == "moving_2_target" and hit >= 2:
+                    raise_stop(a if hit == 2 else tps[hit - 3])
+                elif mode == "percent_below_highest":
+                    raise_stop(best * (1 - sign * pct / 100))
+                elif mode == "percent_below_triggers" and hit >= 1:
+                    raise_stop(tps[hit - 1] * (1 - sign * pct / 100))
+    if not bars or not any(filled):
+        return dict(pnl=0.0, reason="nofill" if bars else "nodata", filled=0, depth=0.0, minutes=len(bars),
+                    tps_hit=0)
+    a, _ = avg()
+    realized += close(q_open, bars[-1][4], "open", a)
+    return done("open", len(bars), a, bars[-1][4])
 
 
 # ======================================================
@@ -408,6 +564,16 @@ def main():
     ap.add_argument("--trigger-mults", default="", help="compare trigger multiples, e.g. 0.8,1,1.2,1.5")
     ap.add_argument("--trail-fracs", default="", help="compare trailing widths as a fraction of the trigger, e.g. 0.3,0.5,0.7")
     ap.add_argument("--tp-pcts", default="", help="compare a fixed take-profit (%% from the average) instead of the trailing")
+    ap.add_argument("--tp-ratios", default="even",
+                    help="signals with take-profits (column tps): share closed at TP1..TPn, by target number like "
+                         "Cornix ratios, e.g. \"50,30,20\"; fewer TPs -> first N rescaled. Variants separated by ';'")
+    ap.add_argument("--stop-mode", default="none",
+                    help="stop after take-profits (signals with tps), Cornix types: none | breakeven:target:1 | "
+                         "breakeven:percent:0.5 | moving_target | moving_2_target | percent_below_highest:0.5:target:1 "
+                         "| percent_below_triggers:0.4:target:1. Variants separated by ';' (first = base). A signal's "
+                         "own stop_mode column is used in the base run")
+    ap.add_argument("--ignore-tps", action="store_true",
+                    help="ignore the signals' take-profits and use the trailing rule for every signal")
     ap.add_argument("--fee-pct", type=float, default=0.11, help="round-trip fee, %% of the position (Bybit taker 2 x 0.055)")
     ap.add_argument("--sl-slip-pct", type=float, default=0.15, help="extra slippage on stops, %% of the position")
     ap.add_argument("--tp-fee-saving", type=float, default=0.035, help="fee saved on a limit take-profit (taker-maker)")
@@ -438,6 +604,15 @@ def main():
         raise SystemExit("no valid signals")
     wvars = parse_weights(args.weights)
     gm, tf, tps = floats(args.trigger_mults), floats(args.trail_fracs), floats(args.tp_pcts)
+    tpvars = parse_weights(args.tp_ratios)
+    try:
+        smvars = [(stop_mode_label(m), m) for m in (parse_stop_mode(x) for x in args.stop_mode.split(";") if x.strip())]
+    except ValueError as e:
+        raise SystemExit(f"--stop-mode: {e}")
+    smvars = smvars or [("none", None)]
+    if args.ignore_tps:
+        for s in sigs:
+            s["tps"] = []
     session = requests.Session() if requests else None
     print(f"[LOAD] {len(sigs)} signals ({bad} skipped) | {sigs[0]['t0']:%Y-%m-%d} .. {sigs[-1]['t0']:%Y-%m-%d}")
 
@@ -458,10 +633,13 @@ def main():
         entries, sign = s["entries"], s["sign"]
         gaps = [abs(b / a - 1) * 100 for a, b in zip(entries, entries[1:])]
         base_gap = min(gaps) if gaps else None
+        has_tp = bool(s["tps"])
         if s["trigger_pct"]:
             trig = s["trigger_pct"]
         elif base_gap:
             trig = base_gap * args.trigger_mult
+        elif has_tp:
+            trig = 0.0
         else:
             errors["one entry and no trigger_pct"] += 1
             continue
@@ -472,19 +650,35 @@ def main():
                 errors[f"cancelled: limit E1 not filled in {args.cancel_min} min"] += 1
                 continue
         common = dict(stop=s["stop"], sign=sign, fee=args.fee_pct, slip=args.sl_slip_pct, e1_market=s["e1_market"])
+        own_sm = smvars[0][1] if s["stop_mode"] == "default" else s["stop_mode"]
+        tpw0 = shares(tpvars[0][1], len(s["tps"])) if has_tp else None
+
+        def run(w, trigger, trail_, tp_pct=0.0, tp_fee_saving=0.0, tpw=None, sm="own"):
+            if has_tp and tp_pct == 0:
+                return replay_tps(bars, entries, w, s["stop"], s["tps"], tpw or tpw0, sign, args.fee_pct,
+                                  args.sl_slip_pct, s["e1_market"], own_sm if sm == "own" else sm,
+                                  args.tp_fee_saving)
+            return replay(bars, entries, w, trigger=trigger, trail=trail_, tp_pct=tp_pct,
+                          tp_fee_saving=tp_fee_saving, **common)
+
         var = {}
         for name, w in wvars:
-            var[f"w:{name}"] = replay(bars, entries, shares(w, len(entries)), trigger=trig, trail=trail, **common)
+            var[f"w:{name}"] = run(shares(w, len(entries)), trig, trail)
         w0 = shares(wvars[0][1], len(entries))
         if base_gap:
             for m in gm:
                 tg = base_gap * m
-                var[f"g:{m:g}"] = replay(bars, entries, w0, trigger=tg, trail=tg * args.trail_frac, **common)
+                var[f"g:{m:g}"] = run(w0, tg, tg * args.trail_frac)
         for f in tf:
-            var[f"t:{f:g}"] = replay(bars, entries, w0, trigger=trig, trail=trig * f, **common)
+            var[f"t:{f:g}"] = run(w0, trig, trig * f)
         for p in tps:
-            var[f"p:{p:g}"] = replay(bars, entries, w0, trigger=trig, trail=trail, tp_pct=p,
-                                     tp_fee_saving=args.tp_fee_saving, **common)
+            var[f"p:{p:g}"] = run(w0, trig, trail, tp_pct=p, tp_fee_saving=args.tp_fee_saving)
+        if len(tpvars) > 1:
+            for name, w in tpvars:
+                var[f"r:{name}"] = run(w0, trig, trail, tpw=shares(w, len(s["tps"])) if has_tp else None)
+        if len(smvars) > 1:
+            for name, m in smvars:
+                var[f"s:{name}"] = run(w0, trig, trail, sm=m)
         res = var[f"w:{wvars[0][0]}"]
         if res["reason"] in ("nofill", "nodata"):
             errors["entries never filled"] += 1
@@ -533,6 +727,9 @@ def main():
          f"Rules: weights {wvars[0][0]} | trigger = smallest entry gap x {args.trigger_mult:g} (unless the signal "
          f"sets trigger_pct), trail = {args.trail_frac:g} x trigger | fee {args.fee_pct:g}% + stop slippage "
          f"{args.sl_slip_pct:g}% | horizon {args.horizon} min",
+         f"Signals with take-profits: {sum(bool(t['tps']) for t in trades)} - exit by TP1..TPn, ratios "
+         f"{tpvars[0][0]}, stop {smvars[0][0]} (a signal's own stop_mode wins), unfilled entries cancelled at TP1"
+         if any(t["tps"] for t in trades) else "Exit: trailing rule (no take-profits in the signals)",
          f"Portfolio: bank {args.bank:g}, "
          + (f"risk {args.risk_pct:g}% of equity at the stop (from the full-ladder average)"
             + (f", margin cap {args.max_margin_pct:g}%" if args.max_margin_pct else "")
@@ -571,6 +768,22 @@ def main():
                  f"{mean(fills[k]):+.3f}% |")
     L.append("")
 
+    tp_tr = [t for t in done if t["tps"]]
+    if tp_tr:
+        L += ["## Take-profits reached (signals with tps)", "",
+              "| TPs reached | trades | ended by | mean |", "|---|---|---|---|"]
+        byhit = defaultdict(list)
+        for t in tp_tr:
+            byhit[t.get("tps_hit", 0)].append(t)
+        for k in sorted(byhit):
+            g = byhit[k]
+            rs = defaultdict(int)
+            for t in g:
+                rs[t["reason"]] += 1
+            L.append(f"| {k} | {len(g)} | {', '.join(f'{r} {n}' for r, n in sorted(rs.items()))} | "
+                     f"{mean([t['pnl'] for t in g]):+.3f}% |")
+        L += ["", "_ended by: tp = all targets, sl = original stop, stop_after_tp = moved stop after a TP, "
+              "moved_stop = stop moved by a % trigger before TP1, open = still open at the horizon._", ""]
     head = ["| variant | taken | stops | mean | mean A / B | equity | max dd |", "|---|---|---|---|---|---|---|"]
     sections = []
     if len(wvars) > 1:
@@ -581,7 +794,12 @@ def main():
     if tf:
         sections.append(("Trailing width (fraction of the trigger)", [(f"trail {f:g}x", f"t:{f:g}") for f in tf]))
     if tps:
-        sections.append(("Fixed take-profit instead of the trailing", [(f"TP {p:g}%", f"p:{p:g}") for p in tps]))
+        sections.append(("Fixed take-profit instead of the trailing (or of the signal's TPs)",
+                         [(f"TP {p:g}%", f"p:{p:g}") for p in tps]))
+    if len(tpvars) > 1:
+        sections.append(("Take-profit ratios (signals with tps)", [(f"TP ratios {n}", f"r:{n}") for n, _ in tpvars]))
+    if len(smvars) > 1:
+        sections.append(("Stop after take-profits (signals with tps)", [(n, f"s:{n}") for n, _ in smvars]))
     for title, items in sections:
         L += [f"## {title}", "", *head, row("base (as above)", trades)[0]]
         for label, key in items:
@@ -634,12 +852,12 @@ def main():
     with (out / "trades.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["time_utc", "symbol", "side", "entries", "stop", "filled", "reason", "pnl_pct", "minutes",
-                    "trigger_pct", "trail_pct", "avg_entry", "exit", "depth", "ladder_risk_pct"])
+                    "trigger_pct", "trail_pct", "avg_entry", "exit", "depth", "ladder_risk_pct", "tps", "tps_hit"])
         for t in trades:
             w.writerow([f"{t['t0']:%Y-%m-%d %H:%M}", t["symbol"], t["side"], ";".join(f"{x:g}" for x in t["entries"]),
                         t["stop"], t["filled"], t["reason"], round(t["pnl"], 4), t["minutes"], round(t["trigger"], 4),
                         round(t["trail"], 4), t.get("avg_entry"), t.get("exit"), round(t["depth"], 3),
-                        round(t["risk_dist"], 4)])
+                        round(t["risk_dist"], 4), ";".join(f"{x:g}" for x in t["tps"]), t.get("tps_hit", "")])
     with (out / "equity.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["time_utc", "equity"])

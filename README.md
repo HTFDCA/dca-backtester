@@ -22,6 +22,9 @@ The same way a signal bot such as Cornix executes a DCA signal:
 - one stop-loss for the whole ladder,
 - trailing exit: activates when price moves `trigger` % from the **current average entry**, then follows the
   best price at `trail` % — or one fixed take-profit moved with the average entry,
+- **or the signal's own take-profits** (up to 10, like Cornix): a share of the position at each TP by target number
+  (`--tp-ratios`), unfilled entries cancelled at TP1, and the stop moved after TPs with the Cornix types —
+  Breakeven, Moving Target, Moving 2 Target, Percent Below Highest, Percent Below Triggers (trigger: a target or a %),
 - fees on every trade, extra slippage on stops,
 - portfolio: margin as a % of current equity **or Cornix Risk Percentage** (the stop of the full ladder loses
   X % of equity, measured from the full-ladder average), leverage, max open positions, one position per symbol,
@@ -54,7 +57,9 @@ time,symbol,side,entries,stop,e1_market
 2026-11-05 14:40,ETHUSDT,short,2650;2668;2690;2715,2745,true
 ```
 
-`time` is UTC. Optional columns: `e1_market` (default true), `trigger_pct`, `trail_pct`.
+`time` is UTC. Optional columns: `e1_market` (default true), `trigger_pct`, `trail_pct`,
+`tps` (TP1..TPn, `;`-separated, up to 10) and `stop_mode` (e.g. `breakeven:target:1`, `moving_target`,
+`percent_below_highest:0.5:target:1`) for signals that exit by their take-profits.
 The rows in `examples/` are made-up examples to show the format, not real signals.
 
 ## Examples
@@ -67,6 +72,10 @@ python3 scripts/dca_backtest.py signals.csv --weights "40,30,20,10" \
 # compare entry weights, trigger sizes, trailing widths and fixed TPs on the same signals
 python3 scripts/dca_backtest.py signals.csv --weights "even;40,30,20,10;10,20,30,40" \
     --trigger-mults 0.8,1,1.2,1.5 --trail-fracs 0.3,0.5,0.7 --tp-pcts 1,1.5
+
+# signals with take-profits: compare TP ratios and how the stop moves after TPs (Cornix stop types)
+python3 scripts/dca_backtest.py signals_with_tps.csv --tp-ratios "50,30,20;34,33,33" \
+    --stop-mode "none;breakeven:target:1;moving_target;moving_2_target;percent_below_highest:0.5:target:1"
 ```
 
 ```bash
