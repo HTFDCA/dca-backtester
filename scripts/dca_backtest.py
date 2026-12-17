@@ -10,8 +10,15 @@ Every signal is replayed the way a signal bot such as Cornix executes it:
     or (optional) by one fixed take-profit moved with the average entry,
   * fees on every trade and extra slippage on stops.
 
-Then a portfolio is simulated: margin per trade as a % of the CURRENT equity, leverage,
-max open positions, one position per symbol, optional cooldown per symbol.
+Then a portfolio is simulated: position size as a fixed margin % of the CURRENT equity or
+Cornix-style "Risk Percentage" (the loss at the stop of the full ladder = X % of equity),
+leverage, max open positions, one position per symbol, optional cooldown per symbol, and the
+limits of a real account: free margin (a signal is skipped when the open positions already use
+the balance) and the exchange minimum order size (small accounts cannot split a ladder).
+
+Entry weights follow Cornix: custom entry ratios belong to the ORDER NUMBER (1, 2, 3 ...); a signal
+with fewer orders gets the first N ratios rescaled to 100 %. To spread one entry over several orders
+(e.g. the edges of a zone), list the orders in the signal and give each its own ratio.
 
 Variants (entry weights, trigger multiples, trailing width, fixed TPs) are compared on the
 SAME signals, and every result is split into two halves of the period (A / B): a rule that
@@ -30,10 +37,12 @@ Candles come from the public Bybit API (no API key needed) and are cached on dis
 
 Usage:
   python3 dca_backtest.py signals.csv
-  python3 dca_backtest.py signals.csv --weights "30,30,15,10,8,7" --margin-pct 15 --leverage 5 \\
-      --max-positions 6 --cooldown-h 6
+  python3 dca_backtest.py signals.csv --weights "40,30,20,10" --margin-pct 10 --leverage 5 \\
+      --max-positions 5 --cooldown-h 4
   python3 dca_backtest.py signals.csv --trigger-mults 1,1.2,1.5 --trail-fracs 0.3,0.5,0.7
-  python3 dca_backtest.py signals.jsonl --weights "even;30,30,15,10,8,7;10,13,16,18,20,23"
+  python3 dca_backtest.py signals.jsonl --weights "even;40,30,20,10;10,20,30,40"
+  python3 dca_backtest.py signals.csv --sizing risk --risk-pct 3 --bank 500 --min-order-usd 5
+  python3 dca_backtest.py signals.csv --split-dates 2026-10-01,2026-11-15
 
 Output (folder --out, default ./dca_backtest_out): report.md, trades.csv, equity.csv
 (+ equity.png when matplotlib is installed).
@@ -127,6 +136,9 @@ def load_signals(path):
             # ladder must go against the trade: long -> each next entry lower
             if any(sign * (b - a) > 0 for a, b in zip(entries, entries[1:])):
                 raise ValueError("entries must go against the trade (long: descending, short: ascending)")
+            if len(set(entries)) != len(entries):
+                print(f"[INPUT] row {i}: equal entry prices - Cornix merges them into one order, so the order "
+                      f"numbers (and the entry ratios) shift", file=sys.stderr)
             out.append({"row": i, "t0": parse_time(r.get("time")), "symbol": str(r["symbol"]).strip().upper(),
                         "side": side, "sign": sign, "entries": entries, "stop": stop,
                         "e1_market": parse_bool(r.get("e1_market"), True),
@@ -249,18 +261,28 @@ def replay(bars, prices, weights, stop, trigger, trail, sign, fee, slip, e1_mark
 # ======================================================
 # PORTFOLIO
 # ======================================================
-def simulate(trades, bank, margin_pct, leverage, max_pos, cooldown_h, one_per_symbol=True):
-    """trades: dicts with t0, t1, symbol, pnl (% of the planned position). Returns equity stats."""
+def simulate(trades, bank, margin_pct, leverage, max_pos, cooldown_h, one_per_symbol=True,
+             sizing="margin", risk_pct=0.0, max_margin_pct=0.0, min_order_usd=0.0):
+    """trades: dicts with t0, t1, symbol, pnl (% of the planned full-ladder position) and, for risk sizing,
+    risk_dist (% from the full-ladder average to the stop) and weights (share of every order).
+
+    sizing "margin": margin = margin_pct % of the current equity, position = margin x leverage.
+    sizing "risk":   position = equity x risk_pct % / risk_dist (Cornix Risk Percentage: the stop of the
+                     full ladder loses risk_pct % of equity), margin = position / leverage;
+                     max_margin_pct > 0 caps the margin of one trade.
+    A trade is skipped when its margin does not fit into the free margin (equity minus the margin of the
+    open positions) or when its smallest order is below min_order_usd (exchange minimum)."""
     eq = peak = bank
     max_dd = 0.0
     open_pos, taken, curve, last = [], [], [], {}
     skipped = defaultdict(int)
+    margins = []
 
     def close_until(t):
         nonlocal eq, peak, max_dd
         open_pos.sort(key=lambda x: x[0]["t1"])
         while open_pos and open_pos[0][0]["t1"] <= t:
-            tr, notional = open_pos.pop(0)
+            tr, notional, _ = open_pos.pop(0)
             eq += tr["pnl"] / 100 * notional
             peak = max(peak, eq)
             max_dd = max(max_dd, (peak - eq) / peak * 100 if peak > 0 else 0)
@@ -278,11 +300,61 @@ def simulate(trades, bank, margin_pct, leverage, max_pos, cooldown_h, one_per_sy
         if len(open_pos) >= max_pos:
             skipped["max positions"] += 1
             continue
-        open_pos.append((tr, eq * margin_pct / 100 * leverage))
+        if eq <= 0:
+            skipped["no equity left"] += 1
+            continue
+        if sizing == "risk":
+            dist = tr.get("risk_dist")
+            if not dist or dist <= 0:
+                skipped["no stop distance"] += 1
+                continue
+            notional = eq * risk_pct / dist
+            margin = notional / leverage
+            if max_margin_pct and margin > eq * max_margin_pct / 100:
+                margin = eq * max_margin_pct / 100
+                notional = margin * leverage
+        else:
+            margin = eq * margin_pct / 100
+            notional = margin * leverage
+        used = sum(o[2] for o in open_pos)
+        if used + margin > eq * (1 + 1e-9):
+            skipped["not enough free margin"] += 1
+            continue
+        if min_order_usd and notional * min(tr.get("weights") or [1.0]) < min_order_usd:
+            skipped["order below exchange minimum"] += 1
+            continue
+        open_pos.append((tr, notional, margin))
         taken.append(tr)
+        margins.append(margin / eq * 100)
         last[tr["symbol"]] = tr["t0"]
     close_until(datetime.max.replace(tzinfo=timezone.utc))
-    return {"eq": eq, "dd": max_dd, "taken": taken, "skipped": dict(skipped), "curve": curve}
+    return {"eq": eq, "dd": max_dd, "taken": taken, "skipped": dict(skipped), "curve": curve,
+            "margin_max": max(margins) if margins else 0.0,
+            "margin_mean": sum(margins) / len(margins) if margins else 0.0}
+
+
+def daily_compounded(bank, eq, t_first, t_last):
+    """Average compounded change of equity per day over the period, %."""
+    days = max((t_last - t_first).total_seconds() / 86400, 1.0)
+    if bank <= 0 or eq <= 0:
+        return None
+    return ((eq / bank) ** (1 / days) - 1) * 100
+
+
+def equity_at(curve, bank, t):
+    """Equity right after the last trade closed before t (bank before the first one)."""
+    e = bank
+    for tt, v in curve:
+        if tt > t:
+            break
+        e = v
+    return e
+
+
+def ladder_risk(entries, weights, stop):
+    """% from the full-ladder weighted average to the stop."""
+    a = sum(p * w for p, w in zip(entries, weights)) / sum(weights)
+    return abs(a - stop) / a * 100
 
 
 # ======================================================
@@ -328,7 +400,7 @@ def main():
     ap.add_argument("--cache", default=str(Path.home() / ".cache" / "dca_backtest"), help="candle cache folder")
     ap.add_argument("--weights", default="even",
                     help="entry weights, variants separated by ';': 'even' or comma list (E1,E2,..), e.g. "
-                         "\"30,30,15,10,8,7\". Shorter ladders take the first N weights rescaled. First = base")
+                         "\"40,30,20,10\". Shorter ladders take the first N weights rescaled. First = base")
     ap.add_argument("--trigger-mult", type=float, default=1.0,
                     help="trigger rule when the signal has no trigger_pct: smallest gap between entries x this")
     ap.add_argument("--trail-frac", type=float, default=0.5,
@@ -348,6 +420,17 @@ def main():
     ap.add_argument("--max-positions", type=int, default=6)
     ap.add_argument("--cooldown-h", type=float, default=0.0, help="per-symbol cooldown between trades (hours)")
     ap.add_argument("--allow-same-symbol", action="store_true", help="allow a second open trade on the same symbol")
+    ap.add_argument("--sizing", choices=("margin", "risk"), default="margin",
+                    help="margin = --margin-pct of equity per trade; risk = Cornix Risk Percentage: the stop of the "
+                         "full ladder loses --risk-pct of equity (risk measured from the full-ladder average)")
+    ap.add_argument("--risk-pct", type=float, default=3.0, help="with --sizing risk: loss at the stop, %% of equity")
+    ap.add_argument("--max-margin-pct", type=float, default=0.0,
+                    help="with --sizing risk: cap of the margin of one trade, %% of equity (0 = no cap)")
+    ap.add_argument("--min-order-usd", type=float, default=0.0,
+                    help="exchange minimum order value (e.g. 5 for many Bybit perps); a trade whose smallest order is "
+                         "below it is skipped. Use with a real --bank in USDT")
+    ap.add_argument("--split-dates", default="",
+                    help="extra report by periods, e.g. 2026-10-01,2026-11-15 (a rule change, a new market regime)")
     args = ap.parse_args()
 
     sigs, bad = load_signals(args.signals)
@@ -406,17 +489,24 @@ def main():
         if res["reason"] in ("nofill", "nodata"):
             errors["entries never filled"] += 1
             continue
+        for name, w in wvars:
+            var[f"w:{name}"]["weights"] = shares(w, len(entries))
+            var[f"w:{name}"]["risk_dist"] = ladder_risk(entries, var[f"w:{name}"]["weights"], s["stop"])
         trades.append({**s, **res, "trigger": trig, "trail": trail, "variants": var,
+                       "weights": w0, "risk_dist": ladder_risk(entries, w0, s["stop"]),
                        "t1": s["t0"] + timedelta(minutes=max(1, res["minutes"]))})
 
     if not trades:
         raise SystemExit("no trades could be replayed: " + json.dumps(dict(errors)))
     split = sorted(t["t0"] for t in trades)[len(trades) // 2]
     sim = lambda tr: simulate(tr, args.bank, args.margin_pct, args.leverage, args.max_positions,
-                              args.cooldown_h, not args.allow_same_symbol)
+                              args.cooldown_h, not args.allow_same_symbol, args.sizing, args.risk_pct,
+                              args.max_margin_pct, args.min_order_usd)
 
     def vtrades(key):
         return [dict(t, pnl=t["variants"][key]["pnl"], reason=t["variants"][key]["reason"],
+                     weights=t["variants"][key].get("weights", t["weights"]),
+                     risk_dist=t["variants"][key].get("risk_dist", t["risk_dist"]),
                      t1=t["t0"] + timedelta(minutes=max(1, t["variants"][key]["minutes"]))) for t in trades]
 
     def row(label, trs):
@@ -431,6 +521,9 @@ def main():
 
     base = sim(trades)
     done = [t for t in trades if t["reason"] != "open"]
+    t_first, t_last = trades[0]["t0"], max(t["t1"] for t in trades)
+    daily = daily_compounded(args.bank, base["eq"], t_first, t_last)
+    fmt_pct = lambda v: "-" if v is None else f"{v:+.2f}%"
     stops = [t for t in done if t["reason"] == "sl"]
     L = [f"# DCA backtest: {Path(args.signals).name}",
          "",
@@ -440,9 +533,14 @@ def main():
          f"Rules: weights {wvars[0][0]} | trigger = smallest entry gap x {args.trigger_mult:g} (unless the signal "
          f"sets trigger_pct), trail = {args.trail_frac:g} x trigger | fee {args.fee_pct:g}% + stop slippage "
          f"{args.sl_slip_pct:g}% | horizon {args.horizon} min",
-         f"Portfolio: bank {args.bank:g}, margin {args.margin_pct:g}% of current equity, x{args.leverage:g}, max "
-         f"{args.max_positions} positions, cooldown {args.cooldown_h:g} h"
-         + ("" if args.allow_same_symbol else ", one position per symbol"),
+         f"Portfolio: bank {args.bank:g}, "
+         + (f"risk {args.risk_pct:g}% of equity at the stop (from the full-ladder average)"
+            + (f", margin cap {args.max_margin_pct:g}%" if args.max_margin_pct else "")
+            if args.sizing == "risk" else f"margin {args.margin_pct:g}% of current equity")
+         + f", x{args.leverage:g}, max {args.max_positions} positions, cooldown {args.cooldown_h:g} h"
+         + ("" if args.allow_same_symbol else ", one position per symbol")
+         + (f", min order {args.min_order_usd:g} USD" if args.min_order_usd else "")
+         + ", free-margin check",
          ""]
     if errors:
         L += ["Not replayed: " + " | ".join(f"{k}: {v}" for k, v in errors.items()), ""]
@@ -458,6 +556,10 @@ def main():
           f"{base['skipped'] if base['skipped'] else ''} |",
           f"| portfolio: final equity | {base['eq']:.2f} ({(base['eq'] / args.bank - 1) * 100:+.1f}%) |",
           f"| portfolio: max drawdown | {base['dd']:.1f}% |",
+          f"| portfolio: per day (compounded) | {fmt_pct(daily)} |",
+          f"| margin per trade: mean / max | {base['margin_mean']:.1f}% / {base['margin_max']:.1f}% of equity |",
+          f"| full-ladder average to stop: min / median | {min(t['risk_dist'] for t in trades):.2f}% / "
+          f"{sorted(t['risk_dist'] for t in trades)[len(trades) // 2]:.2f}% |",
           f"| still open at the horizon | {sum(t['reason'] == 'open' for t in trades)} |",
           ""]
     fills = defaultdict(list)
@@ -489,11 +591,30 @@ def main():
     months = defaultdict(list)
     for t in done:
         months[t["t0"].strftime("%Y-%m")].append(t)
-    L += ["## By month", "", "| month | trades | stops | mean | sum |", "|---|---|---|---|---|"]
+    L += ["## By month", "",
+          "| month | trades | stops | mean | sum | equity at month end | month | per day |",
+          "|---|---|---|---|---|---|---|---|"]
     for m in sorted(months):
         g = months[m]
+        m0 = datetime.strptime(m + "-01", "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        m1 = (m0 + timedelta(days=32)).replace(day=1)
+        e0, e1 = equity_at(base["curve"], args.bank, m0), equity_at(base["curve"], args.bank, m1)
+        days = (min(m1, t_last) - max(m0, t_first)).total_seconds() / 86400
+        pd_ = ((e1 / e0) ** (1 / days) - 1) * 100 if e0 > 0 and e1 > 0 and days >= 1 else None
         L.append(f"| {m} | {len(g)} | {sum(t['reason'] == 'sl' for t in g)} | {mean([t['pnl'] for t in g]):+.3f}% | "
-                 f"{sum(t['pnl'] for t in g):+.2f}% |")
+                 f"{sum(t['pnl'] for t in g):+.2f}% | {e1:.2f} | {(e1 / e0 - 1) * 100 if e0 > 0 else 0:+.1f}% | "
+                 f"{fmt_pct(pd_)} |")
+    cuts = sorted(parse_time(x) for x in args.split_dates.split(",") if x.strip())
+    if cuts:
+        edges = [t_first] + [c for c in cuts if t_first < c < t_last] + [t_last]
+        L += ["", "## By period (--split-dates)", "",
+              "| period | trades | stops | mean | equity change | per day |", "|---|---|---|---|---|---|"]
+        for a, b in zip(edges, edges[1:]):
+            g = [t for t in done if a <= t["t0"] < b or (b == t_last and t["t0"] == b)]
+            e0, e1 = equity_at(base["curve"], args.bank, a), equity_at(base["curve"], args.bank, b)
+            L.append(f"| {a:%Y-%m-%d} .. {b:%Y-%m-%d} | {len(g)} | {sum(t['reason'] == 'sl' for t in g)} | "
+                     f"{mean([t['pnl'] for t in g]):+.3f}% | {(e1 / e0 - 1) * 100 if e0 > 0 else 0:+.1f}% | "
+                     f"{fmt_pct(daily_compounded(e0, e1, a, b))} |")
     L += ["", "## Stops", "", "| time (UTC) | symbol | side | filled | depth | pnl |", "|---|---|---|---|---|---|"]
     for t in stops[:100]:
         L.append(f"| {t['t0']:%Y-%m-%d %H:%M} | {t['symbol']} | {t['side']} | {t['filled']}/{len(t['entries'])} | "
@@ -501,7 +622,10 @@ def main():
     L += ["", "---", "",
           "Notes: 1-minute candles do not show the order of prices inside a minute; the replay assumes the "
           "adverse move first (conservative for stops, may slightly overstate tight trailing exits). pnl = % of the "
-          "planned (full-ladder) position; unfilled entries count as 0. Backtest results are not a promise of "
+          "planned (full-ladder) position; unfilled entries count as 0. Only the signals in the file are tested: "
+          "if the live system also filters signals (setups, market filters) and the file holds only the sent ones - "
+          "or old signals that never went through today's filters - the backtest measures a different set of "
+          "trades than the live system would take. Backtest results are not a promise of "
           "future results. Not financial advice."]
 
     out = Path(args.out)
@@ -510,11 +634,12 @@ def main():
     with (out / "trades.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["time_utc", "symbol", "side", "entries", "stop", "filled", "reason", "pnl_pct", "minutes",
-                    "trigger_pct", "trail_pct", "avg_entry", "exit", "depth"])
+                    "trigger_pct", "trail_pct", "avg_entry", "exit", "depth", "ladder_risk_pct"])
         for t in trades:
             w.writerow([f"{t['t0']:%Y-%m-%d %H:%M}", t["symbol"], t["side"], ";".join(f"{x:g}" for x in t["entries"]),
                         t["stop"], t["filled"], t["reason"], round(t["pnl"], 4), t["minutes"], round(t["trigger"], 4),
-                        round(t["trail"], 4), t.get("avg_entry"), t.get("exit"), round(t["depth"], 3)])
+                        round(t["trail"], 4), t.get("avg_entry"), t.get("exit"), round(t["depth"], 3),
+                        round(t["risk_dist"], 4)])
     with (out / "equity.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["time_utc", "equity"])

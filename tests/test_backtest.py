@@ -85,6 +85,41 @@ def test_end_to_end_offline(tmp="/tmp/dca_bt_test"):
     assert (Path(tmp) / "trades.csv").exists()
 
 
+def test_risk_sizing_loses_risk_pct_at_stop():
+    # full-ladder average to stop 5 %, risk 2 % of equity -> position 40 % of equity;
+    # a stop of exactly -5 % of the position loses 2 % of equity
+    t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    tr = [dict(t0=t, t1=t + timedelta(hours=1), symbol="A", pnl=-5.0, risk_dist=5.0, weights=[0.5, 0.5])]
+    r = B.simulate(tr, 100, 10, 5, 6, 0, sizing="risk", risk_pct=2)
+    assert abs(r["eq"] - 98) < 1e-9, r
+    assert abs(r["margin_max"] - 8) < 1e-9                 # 40 % position / 5x
+
+
+def test_risk_sizing_margin_cap():
+    t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    tr = [dict(t0=t, t1=t + timedelta(hours=1), symbol="A", pnl=10.0, risk_dist=1.0, weights=[1.0])]
+    r = B.simulate(tr, 100, 10, 5, 6, 0, sizing="risk", risk_pct=5, max_margin_pct=20)
+    assert abs(r["margin_max"] - 20) < 1e-9                # 500 % position would need 100 % margin
+    assert abs(r["eq"] - 110) < 1e-9                       # 20 margin x5 = 100 position, +10 %
+
+
+def test_free_margin_and_min_order():
+    t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    tr = [dict(t0=t + timedelta(minutes=i), t1=t + timedelta(hours=5), symbol=s, pnl=1.0,
+               risk_dist=2.0, weights=[0.5, 0.5]) for i, s in enumerate("ABC")]
+    r = B.simulate(tr, 100, 10, 5, 6, 0, sizing="risk", risk_pct=4)   # 200 % position = 40 % margin each
+    assert len(r["taken"]) == 2 and r["skipped"] == {"not enough free margin": 1}, r["skipped"]
+    small = B.simulate(tr[:1], 10, 10, 5, 6, 0, min_order_usd=5)      # 5 USD position, orders of 2.5 USD
+    assert small["taken"] == [] and small["skipped"] == {"order below exchange minimum": 1}
+
+
+def test_daily_compounded_and_ladder_risk():
+    t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    d = B.daily_compounded(100, 121, t, t + timedelta(days=2))
+    assert abs(d - 10) < 1e-9
+    assert abs(B.ladder_risk([100, 98], [0.5, 0.5], 95.04) - 4.0) < 1e-9
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

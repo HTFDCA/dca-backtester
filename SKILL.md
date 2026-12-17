@@ -25,7 +25,7 @@ Optional: `e1_market` (default true = E1 filled at market at the signal time; fa
 
 ```bash
 python3 scripts/dca_backtest.py signals.csv --out out \
-  --weights "30,30,15,10,8,7" --margin-pct 15 --leverage 5 --max-positions 6 --cooldown-h 6
+  --weights "40,30,20,10" --margin-pct 10 --leverage 5 --max-positions 5 --cooldown-h 4
 ```
 
 Exit rule when a signal has no `trigger_pct`: trigger = smallest gap between neighbouring entries x
@@ -33,10 +33,29 @@ Exit rule when a signal has no `trigger_pct`: trigger = smallest gap between nei
 (default 0.5). Fees `--fee-pct` (default 0.11 round trip) and stop slippage `--sl-slip-pct` (0.15) are charged.
 
 Comparisons on the same signals (add any of them):
-- `--weights "even;30,30,15,10,8,7;10,13,16,18,20,23"` - entry weight variants (first one is the base)
+- `--weights "even;40,30,20,10;10,20,30,40"` - entry weight variants (first one is the base)
 - `--trigger-mults 0.8,1,1.2,1.5` - trigger size
 - `--trail-fracs 0.3,0.5,0.7` - trailing width
 - `--tp-pcts 0.8,1,1.5` - one fixed take-profit (moved with the average entry) instead of the trailing
+
+Position size and real-account limits (ask the user how their bot sizes trades):
+- `--sizing margin --margin-pct 10` (default) - margin = 10 % of the current equity per trade.
+- `--sizing risk --risk-pct 3` - Cornix "Risk Percentage": the stop of the FULL ladder loses 3 % of equity, risk
+  measured from the full-ladder weighted average to the stop. Tight stops get big positions:
+  margin = risk % / distance / leverage; `--max-margin-pct` caps one trade.
+- Every run checks free margin: a signal is skipped when the open positions already use the balance.
+- `--bank 300 --min-order-usd 5` - a real balance in USDT and the exchange minimum order value: on a small
+  account the smallest order of the ladder may be below the minimum and the trade is skipped.
+- The report shows margin per trade (mean / max) and the minimum / median distance from the ladder average
+  to the stop, so the user can see how much of the balance one trade can take.
+
+Entry weights the way Cornix applies them: custom entry ratios belong to the ORDER NUMBER (1, 2, 3 ...); a
+signal with fewer orders gets the first N ratios rescaled to 100 %; Cornix merges orders with equal prices.
+To spread one entry over several orders (e.g. near edge / level / far edge of a zone), list those orders in the
+signal and give each its own weight in `--weights`.
+
+Time view: the report has equity by month with the compounded change per day; `--split-dates 2026-10-01,...`
+adds a table per period (rule changes, market regimes).
 
 Candles are cached in `~/.cache/dca_backtest`; reruns are fast. Long histories take a while on the first run
 (about one request per 1000 minutes of every trade).
@@ -54,7 +73,24 @@ Rules for the conclusions you give the user:
 - 1-minute candles hide the order of prices inside a minute; the replay assumes the adverse side first.
   Very tight trailing stops (< ~0.3 %) can look better than they would live.
 - Signal results (bot / channel stats) and a real account differ: market entries, slippage, fees, skipped trades.
+  If the user has the account's closed trades, run `scripts/compare_live.py out/trades.csv closed_pnl.csv`
+  (see below) and explain the differences trade by trade.
+- Selection bias: the backtest only tests the signals in the file. If the live system also filters signals
+  (setups, market filters) and the user mixes old signals that never went through today's filters with new ones,
+  the two parts are different sets of trades. Ask where the signals come from; compare periods separately
+  (`--split-dates`) and do not call a weak old period "the market" before checking this.
 - Always end with: backtest results are not a promise of future results; not financial advice.
+
+## Compare with the real account
+
+```bash
+python3 scripts/compare_live.py out/trades.csv closed_pnl.csv [--side-is-closing] [--live-tz-hours 2]
+```
+
+`closed_pnl.csv`: one closed position per row with close time, symbol, side and closed PnL (column names are
+found automatically or set with `--time-col` / `--symbol-col` / `--side-col` / `--pnl-col` / `--roi-col`).
+Exchange exports often show the CLOSING side (Sell closes a long) and local time - use the two options above.
+The report lists matched trades, signals the account did not trade and account trades the backtest does not have.
 
 ## Tests
 

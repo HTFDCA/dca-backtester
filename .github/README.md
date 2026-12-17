@@ -6,10 +6,13 @@ Most signal channels show you their best trades. This skill shows you **all of t
 It answers the questions every signal trader (and every signal channel admin) actually has:
 
 - How many trades hit the stop, and how deep do trades usually go into the ladder?
-- Which **entry weights** work better: equal, front-loaded (30/30/15/10/8/7) or back-loaded?
+- Which **entry weights** work better: equal, front-loaded (40/30/20/10) or back-loaded?
 - What **trigger** and **trailing** width maximise profit without adding stops?
 - Is a **fixed take-profit** better than a trailing exit?
 - Does the result hold in **both halves** of the period, or is it curve-fitting?
+- How big should a trade be: a fixed % of the balance or **Cornix Risk Percentage** (a fixed loss at the stop)?
+  How much of the balance can one trade take, and how many signals will a small account skip?
+- Why does my **real account** differ from the backtest — trade by trade?
 
 ## How it models execution
 
@@ -20,8 +23,14 @@ The same way a signal bot such as Cornix executes a DCA signal:
 - trailing exit: activates when price moves `trigger` % from the **current average entry**, then follows the
   best price at `trail` % — or one fixed take-profit moved with the average entry,
 - fees on every trade, extra slippage on stops,
-- portfolio: margin as a % of current equity, leverage, max open positions, one position per symbol,
-  optional cooldown per symbol.
+- portfolio: margin as a % of current equity **or Cornix Risk Percentage** (the stop of the full ladder loses
+  X % of equity, measured from the full-ladder average), leverage, max open positions, one position per symbol,
+  optional cooldown per symbol,
+- real-account limits: free margin (signals are skipped when the open trades already use the balance) and the
+  exchange minimum order size (small accounts cannot split a ladder),
+- entry weights the way Cornix applies them: ratios belong to the order number, a shorter signal gets the
+  first N ratios rescaled to 100 %, orders with equal prices are merged. To spread one entry over several orders
+  (zone edges), put those orders in the signal and give each its own weight.
 
 ## Install
 
@@ -52,21 +61,38 @@ The rows in `examples/` are made-up examples to show the format, not real signal
 
 ```bash
 # your channel's settings
-python3 scripts/dca_backtest.py signals.csv --weights "30,30,15,10,8,7" \
-    --margin-pct 15 --leverage 5 --max-positions 6 --cooldown-h 6
+python3 scripts/dca_backtest.py signals.csv --weights "40,30,20,10" \
+    --margin-pct 10 --leverage 5 --max-positions 5 --cooldown-h 4
 
 # compare entry weights, trigger sizes, trailing widths and fixed TPs on the same signals
-python3 scripts/dca_backtest.py signals.csv --weights "even;30,30,15,10,8,7;10,13,16,18,20,23" \
+python3 scripts/dca_backtest.py signals.csv --weights "even;40,30,20,10;10,20,30,40" \
     --trigger-mults 0.8,1,1.2,1.5 --trail-fracs 0.3,0.5,0.7 --tp-pcts 1,1.5
 ```
 
-Output (`dca_backtest_out/`): `report.md`, `trades.csv`, `equity.csv`, `equity.png`.
+```bash
+# Cornix Risk Percentage on a real 300 USDT account with the Bybit minimum order
+python3 scripts/dca_backtest.py signals.csv --sizing risk --risk-pct 3 --max-margin-pct 30 \
+    --bank 300 --min-order-usd 5
+
+# results per period (a rule change, a new market regime)
+python3 scripts/dca_backtest.py signals.csv --split-dates 2026-10-01,2026-11-15
+
+# backtest vs your real account, trade by trade (closed PnL export of the exchange)
+python3 scripts/compare_live.py dca_backtest_out/trades.csv closed_pnl.csv --side-is-closing
+```
+
+Output (`dca_backtest_out/`): `report.md` (summary with margin per trade and compounded return per day,
+variants with halves A / B, equity by month, periods, stops), `trades.csv`, `equity.csv`, `equity.png`.
 
 ## Honest limitations
 
 - 1-minute candles hide the order of prices inside a minute. The replay assumes the adverse move first;
   very tight trailing stops can look better than they are live.
-- A real account differs from a channel's statistics: market fills, slippage, fees, skipped trades.
+- A real account differs from a channel's statistics: market fills, slippage, fees, skipped trades —
+  `compare_live.py` shows where.
+- Only the signals in your file are tested. If your live system filters signals and you mix old signals that
+  never went through today's filters with new ones, you are testing two different sets of trades — compare the
+  periods separately (`--split-dates`).
 - A backtest shows how rules behaved on past data. It is not a forecast.
 
 ## Who made this
