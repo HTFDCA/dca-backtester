@@ -27,6 +27,16 @@ Optional: `e1_market` (default true = E1 filled at market at the signal time; fa
 - No signals yet? `examples/htf_channel_signals.csv` has 328 real signals of the HTF Adaptive DCA Signals channel
   (Oct–Dec 2026) to try the skill on.
 
+## Candles: pick the source
+
+1. Default: public Bybit API (no key).
+2. Bybit blocked but Binance reachable: `--exchange binance` (USDT-M futures; prices differ slightly from Bybit -
+   tell the user which exchange the backtest used).
+3. No network for scripts but an exchange connector / tool: `--export-requests windows.csv` lists the 1m windows the
+   signals need; fetch them into `candles/<SYMBOL>.csv` (ts,open,high,low,close; ts in ms or ISO UTC) and run with
+   `--candles-dir candles`. About three 1000-candle requests per signal: for many signals suggest running the
+   script on the user's computer instead.
+
 ## 2. Run
 
 ```bash

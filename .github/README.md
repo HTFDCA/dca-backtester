@@ -57,6 +57,13 @@ time,symbol,side,entries,stop,e1_market
 `time` is UTC. Optional columns: `e1_market` (default true), `trigger_pct`, `trail_pct`.
 The rows in `examples/` are made-up examples to show the format, not real signals.
 
+## Candles from Bybit, Binance or files
+
+Public Bybit 1m candles by default (no API key). `--exchange binance` uses Binance USDT-M futures for agents and
+networks that cannot reach Bybit. `--candles-dir candles` reads `candles/<SYMBOL>.csv` (ts,open,high,low,close) with
+no network at all — an AI agent can fill them through any exchange connector; `--export-requests windows.csv` lists
+the windows the signals need.
+
 ## Examples
 
 ```bash

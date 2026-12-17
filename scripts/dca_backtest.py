@@ -38,7 +38,9 @@ Input: CSV or JSONL with one signal per row / line:
               (Cornix types: breakeven, moving_target, moving_2_target, percent_below_highest,
               percent_below_triggers; trigger target:N or percent:X)
 
-Candles come from the public Bybit API (no API key needed) and are cached on disk.
+Candles come from the public Bybit API (no API key needed) and are cached on disk; --exchange binance uses
+Binance USDT-M futures instead, and --candles-dir reads them from CSV files (no network at all: an AI agent can
+fill them through any connector; --export-requests lists the windows needed).
 
 Usage:
   python3 dca_backtest.py signals.csv
@@ -62,6 +64,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 import time
 from collections import defaultdict
@@ -170,17 +173,90 @@ def load_signals(path):
 
 
 # ======================================================
-# CANDLES (public Bybit API, cached)
+# CANDLES (public Bybit / Binance API or files, cached)
 # ======================================================
+BINANCE_KLINE_URL = "https://fapi.binance.com/fapi/v1/klines"
+SOURCE = {"exchange": "bybit", "candles_dir": None}
+_FILE_CACHE = {}
+
+
+def _ts_ms(v):
+    v = str(v).strip()
+    if re.fullmatch(r"\d{12,14}", v):
+        return int(v)
+    if re.fullmatch(r"\d{9,11}", v):
+        return int(v) * 1000
+    return int(parse_time(v).timestamp() * 1000)
+
+
+def load_candle_file(symbol, candles_dir):
+    """Candles from <candles_dir>/<SYMBOL>.csv (columns ts/time, open, high, low, close; ts in ms, s or ISO UTC)
+    or <SYMBOL>.json (list of [ts, o, h, l, c]). Any extra columns are ignored."""
+    if symbol in _FILE_CACHE:
+        return _FILE_CACHE[symbol]
+    d = Path(candles_dir)
+    bars = {}
+    f_csv, f_json = d / f"{symbol}.csv", d / f"{symbol}.json"
+    if f_csv.exists():
+        with f_csv.open(encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                r = {k.strip().lower(): v for k, v in r.items() if k}
+                ts = r.get("ts") or r.get("time") or r.get("timestamp") or r.get("open_time") or r.get("time_utc")
+                if ts in (None, ""):
+                    continue
+                t_ = _ts_ms(ts) // MIN_MS * MIN_MS
+                bars[t_] = (t_, float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]))
+    elif f_json.exists():
+        for k in json.loads(f_json.read_text(encoding="utf-8")):
+            t_ = _ts_ms(k[0]) // MIN_MS * MIN_MS
+            bars[t_] = (t_, float(k[1]), float(k[2]), float(k[3]), float(k[4]))
+    _FILE_CACHE[symbol] = bars
+    return bars
+
+
+def _fetch_chunk(session, symbol, cur, end):
+    """One request of up to 1000 1m candles from the selected exchange: list of (ts, o, h, l, c)."""
+    ex = SOURCE["exchange"]
+    for attempt in range(4):
+        try:
+            if ex == "binance":
+                data = session.get(BINANCE_KLINE_URL, params={"symbol": symbol, "interval": "1m", "startTime": cur,
+                                                              "endTime": end + MIN_MS - 1, "limit": 1000},
+                                   timeout=15).json()
+                if isinstance(data, list):
+                    return [(int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4])) for k in data]
+                err = data.get("msg", "no data")
+            else:
+                data = session.get(KLINE_URL, params={"category": "linear", "symbol": symbol, "interval": "1",
+                                                      "start": cur, "end": end, "limit": 1000}, timeout=15).json()
+                if data.get("retCode") == 0:
+                    return [(int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]))
+                            for k in (data.get("result") or {}).get("list") or []]
+                err = data.get("retMsg", "no data")
+        except Exception as e:                   # network hiccup
+            err = str(e)
+        if "nvalid symbol" in str(err) or "not supported" in str(err):
+            break
+        time.sleep(0.8 * (attempt + 1))
+    raise RuntimeError(f"{symbol} ({ex}): {err}")
+
+
 def get_1m(symbol, start, minutes, cache_dir, session, sleep=0.12):
-    """1m candles [(ts_ms, o, h, l, c)] from the minute after `start`, oldest first."""
+    """1m candles [(ts_ms, o, h, l, c)] from the minute after `start`, oldest first.
+    Source: --candles-dir files, else the public API of --exchange (bybit / binance), cached on disk."""
     t0 = int(start.timestamp() // 60 * 60 * 1000) + MIN_MS
     t1 = t0 + (minutes - 1) * MIN_MS
     now = int(time.time() * 1000) // MIN_MS * MIN_MS - MIN_MS
     t1 = min(t1, now)
     if t1 < t0:
         return []
-    path = Path(cache_dir) / f"{symbol}_{t0}_{t1}.json"
+    if SOURCE["candles_dir"]:
+        allb = load_candle_file(symbol, SOURCE["candles_dir"])
+        if not allb:
+            raise RuntimeError(f"no candle file {symbol}.csv in {SOURCE['candles_dir']}")
+        return [allb[k] for k in sorted(allb) if t0 <= k <= t1]
+    prefix = "" if SOURCE["exchange"] == "bybit" else SOURCE["exchange"] + "_"
+    path = Path(cache_dir) / f"{prefix}{symbol}_{t0}_{t1}.json"
     if path.exists():
         return [tuple(x) for x in json.loads(path.read_text())]
     if requests is None:
@@ -188,20 +264,9 @@ def get_1m(symbol, start, minutes, cache_dir, session, sleep=0.12):
     bars, cur = {}, t0
     while cur <= t1:
         end = min(t1, cur + 999 * MIN_MS)
-        data = None
-        for attempt in range(4):
-            try:
-                data = session.get(KLINE_URL, params={"category": "linear", "symbol": symbol, "interval": "1",
-                                                      "start": cur, "end": end, "limit": 1000}, timeout=15).json()
-                if data.get("retCode") == 0:
-                    break
-            except Exception as e:                   # network hiccup
-                data = {"retMsg": str(e)}
-            time.sleep(0.8 * (attempt + 1))
-        if not data or data.get("retCode") != 0:
-            raise RuntimeError(f"{symbol}: {(data or {}).get('retMsg', 'no data')}")
-        for k in (data.get("result") or {}).get("list") or []:
-            bars[int(k[0])] = (int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]))
+        for b in _fetch_chunk(session, symbol, cur, end):
+            if t0 <= b[0] <= t1:
+                bars[b[0]] = b
         cur = end + MIN_MS
         time.sleep(sleep)
     out = [bars[t] for t in sorted(bars)]
@@ -574,6 +639,13 @@ def main():
                          "own stop_mode column is used in the base run")
     ap.add_argument("--ignore-tps", action="store_true",
                     help="ignore the signals' take-profits and use the trailing rule for every signal")
+    ap.add_argument("--exchange", choices=("bybit", "binance"), default="bybit",
+                    help="public 1m candles from Bybit (default) or Binance USDT-M futures (no API key). Prices differ "
+                         "slightly between exchanges: use the exchange the signals were traded on when you can")
+    ap.add_argument("--candles-dir", help="no network: read 1m candles from <dir>/<SYMBOL>.csv "
+                                          "(ts,open,high,low,close; ts in ms, s or ISO UTC) or <SYMBOL>.json")
+    ap.add_argument("--export-requests", help="write the candle windows the signals need (symbol, from, to, minutes) "
+                                              "to this CSV and exit - fill --candles-dir from any source")
     ap.add_argument("--fee-pct", type=float, default=0.11, help="round-trip fee, %% of the position (Bybit taker 2 x 0.055)")
     ap.add_argument("--sl-slip-pct", type=float, default=0.15, help="extra slippage on stops, %% of the position")
     ap.add_argument("--tp-fee-saving", type=float, default=0.035, help="fee saved on a limit take-profit (taker-maker)")
@@ -602,6 +674,17 @@ def main():
     sigs, bad = load_signals(args.signals)
     if not sigs:
         raise SystemExit("no valid signals")
+    SOURCE["exchange"], SOURCE["candles_dir"] = args.exchange, args.candles_dir
+    if args.export_requests:
+        with open(args.export_requests, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["symbol", "from_utc", "to_utc", "minutes"])
+            for s in sigs:
+                a_ = s["t0"].replace(second=0, microsecond=0) + timedelta(minutes=1)
+                w.writerow([s["symbol"], f"{a_:%Y-%m-%d %H:%M}",
+                            f"{a_ + timedelta(minutes=args.horizon - 1):%Y-%m-%d %H:%M}", args.horizon])
+        raise SystemExit(f"[OUT] {args.export_requests}: {len(sigs)} candle windows "
+                         f"({len(set(s['symbol'] for s in sigs))} symbols, {len(sigs) * args.horizon} 1m candles)")
     wvars = parse_weights(args.weights)
     gm, tf, tps = floats(args.trigger_mults), floats(args.trail_fracs), floats(args.tp_pcts)
     tpvars = parse_weights(args.tp_ratios)
@@ -730,6 +813,8 @@ def main():
          f"Signals with take-profits: {sum(bool(t['tps']) for t in trades)} - exit by TP1..TPn, ratios "
          f"{tpvars[0][0]}, stop {smvars[0][0]} (a signal's own stop_mode wins), unfilled entries cancelled at TP1"
          if any(t["tps"] for t in trades) else "Exit: trailing rule (no take-profits in the signals)",
+         f"Candles: " + (f"files in {args.candles_dir}" if args.candles_dir else
+                         f"{args.exchange} public API, 1m"),
          f"Portfolio: bank {args.bank:g}, "
          + (f"risk {args.risk_pct:g}% of equity at the stop (from the full-ladder average)"
             + (f", margin cap {args.max_margin_pct:g}%" if args.max_margin_pct else "")

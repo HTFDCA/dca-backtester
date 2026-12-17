@@ -190,6 +190,35 @@ def test_tps_stop_before_tp1():
     assert abs(r["pnl"] - (97 / 99.5 - 1) * 100 + 0.3) < 1e-9
 
 
+
+def test_candles_dir_and_export_requests(tmp="/tmp/dca_bt_files"):
+    import importlib
+    importlib.reload(B)                                  # the end-to-end test replaced B.get_1m
+    d = Path(tmp)
+    (d / "candles").mkdir(parents=True, exist_ok=True)
+    rows = ["ts,open,high,low,close"]
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    p = 100.0
+    for i in range(1, 400):
+        ts = t0 + timedelta(minutes=i)
+        h = p + (1.6 if i == 30 else 0.1)
+        rows.append(f"{ts:%Y-%m-%d %H:%M},{p},{h},{p - 0.1},{p}")
+    (d / "candles" / "AAAUSDT.csv").write_text("\n".join(rows))
+    (d / "s.csv").write_text("time,symbol,side,entries,stop,tps\n2026-01-01 00:00,AAAUSDT,long,100;99,97,101.5\n")
+    sys.argv = ["x", str(d / "s.csv"), "--export-requests", str(d / "req.csv"), "--horizon", "300"]
+    try:
+        B.main()
+    except SystemExit:
+        pass
+    req = (d / "req.csv").read_text().splitlines()
+    assert req[1].startswith("AAAUSDT,2026-01-01 00:01,2026-01-01 05:00,300"), req
+    sys.argv = ["x", str(d / "s.csv"), "--candles-dir", str(d / "candles"), "--out", str(d / "out"), "--horizon", "300"]
+    B.main()
+    tr = (d / "out" / "trades.csv").read_text()
+    assert ",tp," in tr, tr
+    assert "files in" in (d / "out" / "report.md").read_text()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
