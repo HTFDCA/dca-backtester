@@ -84,6 +84,22 @@ python3 scripts/compare_live.py dca_backtest_out/trades.csv closed_pnl.csv --sid
 Output (`dca_backtest_out/`): `report.md` (summary with margin per trade and compounded return per day,
 variants with halves A / B, equity by month, periods, stops), `trades.csv`, `equity.csv`, `equity.png`.
 
+## Try it on real signals: our channel
+
+`examples/htf_channel_signals.csv` holds every DCA signal published in our Telegram channel
+[@freesignalsch](https://t.me/freesignalsch) from 19 Oct to 16 Dec 2026 — 328 signals exactly as they were posted
+(time in UTC, the Cornix entry orders, the stop, whether E1 was a market entry, and the trailing trigger / trail
+written in each signal). Nothing is left out: losing signals and stops are in the file too.
+
+```bash
+python3 scripts/dca_backtest.py examples/htf_channel_signals.csv --weights "even;40,30,20,10" \
+    --margin-pct 10 --leverage 5 --max-positions 5 --cooldown-h 4 --split-dates 2026-11-15
+```
+
+With these neutral settings the backtest shows a 94 % win rate with 19 stops out of 325 replayed signals; every
+stop is listed in the report. The entry weights and position size of our own account are not in the file — try
+your own. A backtest of past signals is not a promise of future results.
+
 ## Honest limitations
 
 - 1-minute candles hide the order of prices inside a minute. The replay assumes the adverse move first;
